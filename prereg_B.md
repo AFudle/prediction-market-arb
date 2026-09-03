@@ -143,3 +143,113 @@ finding.
 - 2026-09-03. File created before any pair or price data is analysed. Tier definitions and
   the liquidity threshold ($50 at the best level for half of a block) are mine; Anas may
   amend them at the pair review, and any amendment is logged here with the date.
+
+- 2026-09-03, amendment 1, same day, still before any data. I sent the draft above to an
+  independent reviewer (a second model, not shown my reasoning) and asked for the strongest
+  flaws. Most of what came back was right, so the design below replaces the sections
+  "Definitions", "Hypotheses", "Statistics" and parts of "Data" and "Kill criteria". The
+  original text stays above for the record. Where I rejected a point I say why.
+
+  Data and QA.
+  a. The sub-second replay needs a continuous Kalshi book. If the capture runs on the 60 s
+     REST poll only (no key), the delay curve is not computed at all: the study then reports
+     displayed after-fee edge at the poll times and nothing about executability. No
+     last-snapshot carry-forward at finer resolution, ever.
+  b. Kalshi WebSocket: any `seq` discontinuity invalidates that market's book from the last
+     verified message until the next `orderbook_snapshot`. Time gaps alone were not enough.
+  c. Polymarket: `price_change` may add a level or set one to zero; the QA checks schema,
+     asset id, non-negative size and tick conformity, and compares against the `hash` field
+     when one is present. REST snapshots are merged by buffering stream events during the
+     request and applying those newer than the snapshot; if the ordering cannot be
+     recovered the book is invalid until the next clean `book` event.
+  d. Any interval from the last verified state to a successful re-sync is excluded, not only
+     the 5 s after it. Fill assumption (c) above is therefore dropped; every signal uses a
+     verified book on both venues or does not exist.
+  e. Trade polling keeps the cursor, deduplicates on trade id, uses `min_ts`, pages to the
+     end, and stores block trades with their flag.
+  f. Fees. Kalshi: the general 2022 formula with the per-fill rounding the current docs
+     state ($0.000001), cent rounding as a sensitivity, not the primary. At capture start the
+     market object of every Kalshi market in the pair list is stored and any fee fields in
+     it are recorded; if a market carries its own fee parameters those are used and the
+     difference is reported. Polymarket: the market's own `feeRate` from the market object,
+     stored at capture start. All cash flows are computed in integer units (cents on Kalshi,
+     the CLOB's price and size decimals on Polymarket).
+  g. Kalshi book invariant: best YES bid + best NO bid <= $1.00. A violation is a crossed
+     book and the market is flagged for that interval.
+  h. The first 2 hours of the capture are a pilot used only to check the capture and the
+     QA. Nothing from them enters the confirmatory analysis.
+
+  Pairs.
+  i. Tier 1 now requires a per-pair payoff table: every resolution state of each contract
+     written down with the rule source, the observation window, the timezone and the
+     cancellation treatment, and the two columns must agree in every state. "Within one
+     day" is gone; a different deadline is Tier 2. The rubric and thresholds are frozen by
+     this commit. Anything Anas changes at the pair review makes the affected pair
+     exploratory rather than confirmatory.
+  j. Liquidity is decided at decision time: a pair is eligible at t if in the 60 s before t
+     both venues showed a bid and an ask on YES with at least $50 at the best level. The
+     whole-capture liquidity share is used for the feasibility (kill) count only.
+  k. The claim card's "riskless dollar" is withdrawn. What is measured is a displayed
+     cross-venue price inconsistency after fees; settlement timing, capital lock-up and
+     venue risk are outside the measurement and are listed as such in results.md.
+
+  Units and replay.
+  l. The unit of analysis is a decision time, not an episode: a fixed grid every 10 s on the
+     local clock from the end of the pilot to the end of the capture. At each decision time
+     the state is the last verified book on each venue. A signal is a decision time with
+     positive after-fee edge for some direction and some eligible pair. Total P&L per signal
+     is q (1 - a - n) - F_A(q) - F_B(q) with fees for all q contracts; the edge per dollar
+     deployed is that divided by q (a + n) + F_A + F_B. Episodes (maximal runs of positive
+     edge in the event stream) are kept for the descriptive duration statistic only, with
+     the raw run length reported and no cooldown.
+  m. Fill replay is a displayed-depth bound, and is called that. At arrival each leg walks
+     the visible levels of the arrival book up to its limit price for up to q contracts.
+     Assumption (a): full displayed size at each level; (b): half of the displayed size at
+     each level. Nothing beyond the displayed book fills.
+  n. Delay scenarios: symmetric D in {0, 250 ms, 1 s, 5 s} on both legs, plus two adverse
+     scenarios at D = 1 s where one venue's leg arrives a further 1 s late (each venue in
+     turn). D = 0 is an arithmetic check of the displayed edge and is not evidence of
+     executability.
+  o. Unwind of a one-legged fill: 1 s after the leg's arrival, sell by walking that venue's
+     displayed bids. Any remainder is valued two ways, both reported: at the lowest
+     displayed bid level minus one tick (optimistic) and at zero (pessimistic). The
+     pessimistic value is the primary.
+
+  Hypotheses (replacing the table).
+  B1 (primary). Mean edge per dollar deployed at D = 1 s under fill (a), unwind pessimistic,
+     Tier 1 pairs, has a one-sided 95 % lower confidence bound above zero. Whether it is
+     also above 1 cent per dollar is reported as the economic threshold. Falsifier: the
+     lower bound is at or below zero. A positive point estimate with a bound below zero is
+     reported as inconclusive, not as a failure of the edge.
+  B2 (confirmatory). Per signal, paired difference d = P&L(5 s) - 0.5 P&L(0). Supported if
+     the 95 % upper bound of the mean of d is below zero; falsified if the lower bound is
+     above zero; otherwise inconclusive.
+  B1 and B2 form the confirmatory family, Holm at 5 %. B3 (episode durations, with
+  right-censored runs at gaps or capture boundaries reported separately), B4 (share of
+  one-legged outcomes with its bootstrap interval), and B5 (distribution of per-pair means
+  and how many have a positive lower bound after BH at 10 %) are exploratory.
+
+  Inference.
+  p. The sign-flip permutation test is withdrawn: signals are selected on positive displayed
+     edge and are not sign-symmetric under any null I can state. Intervals come from a
+     cluster bootstrap, clusters = event family x hour, where an event family is the set of
+     pairs on the same underlying event; B = 10,000, percentile. The number of clusters is
+     reported and if it is below 20 the bounds are labelled unreliable.
+  q. Kelly sizing is exploratory only: the policy is fitted on the first half of the
+     post-pilot capture and evaluated on the second half, with capital committed until
+     resolution and no reuse.
+  r. Teardown adds three signals drawn at random with seed 20260902 to the three selected
+     ones, and every reconstruction failure is listed.
+
+  Kill criteria (replacing).
+  1. The capture window is one scheduled 24 h run. Fewer than 30 Tier 1 pairs eligible at
+     any decision time in that window is a feasibility failure and is the result. One
+     further 24 h run is allowed only if the first failed for capture faults (kill 2), never
+     for too few pairs.
+  2. Verified coverage below 12 h on either venue, or more than 20 % of Polymarket events
+     failing QA: fall back to the retrospective design and say so.
+  3. Terms, unchanged.
+
+  Rejected: the reviewer wanted venue-specific measured latency distributions. I have no
+  way to measure them without sending orders, so the delay grid with adverse scenarios
+  stands and is labelled as an assumption.
