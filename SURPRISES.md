@@ -57,3 +57,17 @@ use /markets/keyset". The keyset endpoint returns `{markets, next_cursor}` and
 takes the cursor back as `after_cursor`; `cursor`, `next_cursor`, `after` and
 `nextCursor` are all silently ignored and return page 0 again. The parameter
 name is only in the OpenAPI document, saved to `data/raw/docs/`.
+
+## 2026-09-03: the draft is 300 near-verbatim title copies, mostly long-dated
+
+Every one of the 300 candidates scores 0.93 or above and 276 score 0.98 or
+above: the venues copy each other's titles word for word for multi-candidate
+political markets (French president 2027, next Romanian PM, Brazilian
+governors, Canadian mayors), the Chess Olympiad, Time person of the year and
+Big Brother. The cap of 300 fills up with those before any market whose title
+is phrased differently on the two venues (most sport and crypto markets), and
+170 of the 300 Kalshi legs close in 2027 or later. Liquidity is not used in
+the draft, by design, so how many of these show $50 on both sides during the
+capture is unknown; kill 1 (30 Tier 1 pairs) is at real risk from this list
+alone. Raising the cap or adding a second pass keyed on close date would be a
+change to the draft method and goes in the change-log only if Anas wants it.
