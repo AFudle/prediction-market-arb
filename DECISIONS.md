@@ -102,3 +102,15 @@ The runbook says to move the smoke tapes aside before the scheduled run; I
 preferred that to a per-run subdirectory because the trades state file and the
 market objects file are also per directory and a restart of the real run must
 find them.
+
+## 2026-09-03: the draft matching, after the run
+
+Two corrections to the greedy-matching entry above. The run was not under a
+minute: listing took 22 minutes for both venues and the matching about 15
+minutes over 117,443 by 93,212 markets, because the blocking on two shared
+tokens still admits large blocks for common words like "win" and "2026". And
+an independent review pointed out that greedy matching in score order does not
+maximise total match quality: an early edge can take a market that two better
+pairs needed. A maximum-weight bipartite matching would fix that. Neither is
+changed now; the list is frozen and both are options for a second pass if
+Anas wants one (prereg change-log, same date).

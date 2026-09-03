@@ -253,3 +253,17 @@ finding.
   Rejected: the reviewer wanted venue-specific measured latency distributions. I have no
   way to measure them without sending orders, so the delay grid with adverse scenarios
   stands and is labelled as an assumption.
+
+- 2026-09-03, deviation, logged after `00_pairs_draft.py` ran and before the list is
+  reviewed. "Pair construction" says candidates come from title and resolution text
+  similarity. The script scored titles only (Kalshi `title` plus `yes_sub_title` against
+  Polymarket `question` plus `groupItemTitle`: half Jaccard on informative tokens, half
+  difflib ratio on the normalised strings, blocking on two shared tokens, greedy one-to-one
+  matching in descending score, cap 300). `rules_primary` and `description` are carried in
+  the CSV for the reviewer but do not enter the score. Reason: the two venues' resolution
+  texts differ in length and format so much that a similarity on them ranks below noise in
+  the probe. The list is frozen as it came out. The composition (SURPRISES.md, same date) is
+  known before tiering; no change to the method is made on that basis. If Anas wants a
+  second pass (resolution text in the score, blocking on close date, a higher cap, or a
+  maximum-weight matching in place of the greedy one), it is a separate, labelled cohort or
+  a dated amendment here, not a replacement of this list.
