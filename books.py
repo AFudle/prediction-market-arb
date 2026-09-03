@@ -224,12 +224,18 @@ class PolyBook:
 def merge_snapshot(book: PolyBook, snapshot: dict, buffered: list) -> str:
     # Amendment 1(c): stream events that arrived while the REST request was in
     # flight are buffered; after the cutover only those newer than the snapshot
-    # are re-applied. `buffered` is a list of (change_dict, ts_ms).
+    # are re-applied. `buffered` is a list of (change_dict, ts_ms). A change
+    # stamped in the same millisecond as the snapshot could be on either side
+    # of it, so the ordering is not recoverable and the book stays invalid
+    # until the next clean book event, as 1(c) says.
     reason = book.apply_book(snapshot)
     if reason:
         return reason
+    if any(ts_ms == book.ts_ms for _, ts_ms in buffered):
+        book.verified = False
+        return "ambiguous_cutover"
     for change, ts_ms in buffered:
-        if ts_ms <= book.ts_ms:
+        if ts_ms < book.ts_ms:
             continue
         reason = book.apply_price_change(change, ts_ms)
         if reason:

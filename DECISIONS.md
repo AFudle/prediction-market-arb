@@ -74,3 +74,31 @@ market is eligible when the displayed size at the best YES ask and at the best
 NO ask are each worth at least $50 at that price. The constant sits at the top
 of `02_qa_capture.py` and the share is reported per pair so the threshold can
 be changed before the pilot without touching the tapes.
+
+## 2026-09-03: pair eligibility follows amendment 1(j), superseding the entry above
+
+The "$50 at the best ask on both sides" reading above was mine, not the
+prereg's. Amendment 1(j) fixes the rule: in the 60 s before a decision time
+both venues showed a YES bid and a YES ask worth at least $50 at the best
+level. `02_qa_capture.py` now implements that and reports the kill 1 numbers
+from it. I read "in the 60 s before t" as held throughout those 60 s, which is
+the stricter of the two readings; if the intended reading is "at some point in
+the 60 s", the constant `LIQ_WINDOW_NS` and one comparison change, the tapes
+do not. Flagged as an open question.
+
+## 2026-09-03: a leg restarts on an unexpected error rather than ending
+
+The capture is unattended for 24 h. A bug in one leg (a KeyError on an
+unexpected frame, say) used to end that leg silently and leave the other legs
+running, which would look like a healthy run with a hole in one venue. Now the
+leg is restarted after the backoff and the error is on the tape as a
+`worker_error` meta line, so the QA step can see the gap and the log says why.
+
+## 2026-09-03: one capture directory per run
+
+The QA step takes the pilot start from the first `capture_start` line on the
+tape, so a smoke test must not share `data/raw/capture/` with the real run.
+The runbook says to move the smoke tapes aside before the scheduled run; I
+preferred that to a per-run subdirectory because the trades state file and the
+market objects file are also per directory and a restart of the real run must
+find them.

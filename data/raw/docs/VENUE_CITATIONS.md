@@ -112,3 +112,8 @@ circumvent or attempt to circumvent these restrictions is prohibited."), and the
 (`polymarket_tos_raw_2026-09-03.html`) does not contain the terms text. The terms are
 unverified; Anas should open the page from his own connection and read the data-use and
 automated-access clauses before the capture runs. Recorded in prereg_B.md and DECISIONS.md.
+
+Gamma OpenAPI (`polymarket_gamma_openapi_2026-09-03.json`, from
+`https://gamma-api.polymarket.com/openapi.json`): `GET /markets` refuses `offset` past
+about 2,000 (422 "offset too large, use /markets/keyset"); `GET /markets/keyset` returns
+`{markets, next_cursor}` and takes `after_cursor`. Used by the pair draft only.

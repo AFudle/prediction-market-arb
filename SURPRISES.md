@@ -40,3 +40,20 @@ assumes the first element is the top of book.
 
 Same word "delta" in the prereg for both, different semantics on the wire.
 `PolyBook.apply_price_change` sets the level; `KalshiBook.apply_delta` adds.
+
+## 2026-09-03: Kalshi lists 150k+ multivariate combos ahead of its single markets
+
+`GET /markets?status=open` returned page after page of KXMVECROSSCATEGORY
+combos (parlays over other markets) before any ordinary market. The first
+draft run held every object in memory and passed 12 GB before it was killed.
+The `mve_filter=exclude` parameter is not on the cached markets doc page but
+the server honours it; with it the listing is 117,421 single markets over 118
+pages of 1,000. The draft now streams pages to disk and keeps eight fields.
+
+## 2026-09-03: Gamma stops at offset 2,000
+
+`GET /markets` with `offset` past about 2,000 answers 422 "offset too large,
+use /markets/keyset". The keyset endpoint returns `{markets, next_cursor}` and
+takes the cursor back as `after_cursor`; `cursor`, `next_cursor`, `after` and
+`nextCursor` are all silently ignored and return page 0 again. The parameter
+name is only in the OpenAPI document, saved to `data/raw/docs/`.

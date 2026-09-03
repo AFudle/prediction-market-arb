@@ -1,6 +1,6 @@
 # raw tapes and listings stay on this machine (Kalshi data terms, see VENUE_CITATIONS.md)
 data/raw/capture/
 data/raw/retro/
-data/raw/*_markets_*.json.gz
+data/raw/*_markets_*.json*.gz
 __pycache__/
 *.pyc

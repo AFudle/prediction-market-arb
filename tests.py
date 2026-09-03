@@ -112,6 +112,10 @@ def test_poly_crossed_and_merge() -> None:
     assert books.merge_snapshot(b, snap, buffered) == ""
     assert price("0.41") not in b.bids and b.bids[price("0.42")] == size("5")
     assert not books.is_crossed(b)
+    # a change in the snapshot's own millisecond cannot be ordered against it
+    same_ms = [({"asset_id": "TOK", "price": "0.43", "size": "5", "side": "BUY"}, 2000)]
+    assert books.merge_snapshot(b, snap, same_ms) == "ambiguous_cutover"
+    assert not b.verified
 
 
 def test_depth_walk_partial_fills() -> None:

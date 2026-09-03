@@ -53,6 +53,14 @@ SEED = 20260902
 
 rng = random.Random(SEED)
 OPEN_FILES: dict = {}
+# Every line carries the run id and a per-venue counter so the QA step can
+# check that a file is complete and in the order the process saw things.
+RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+REC_SEQ: dict = {}
+# gzip buffers a whole block; a sync flush every few seconds bounds what a hard
+# kill can lose to that interval.
+FLUSH_EVERY_S = 5
+LAST_FLUSH: dict = {}
 
 
 def utc_stamp() -> str:
@@ -73,6 +81,8 @@ def write_line(venue: str, record: dict) -> None:
     record["recv_ns"] = recv_ns
     record["mono_ns"] = time.monotonic_ns()
     record["venue"] = venue
+    record["run"] = RUN_ID
+    record["rec"] = REC_SEQ[venue] = REC_SEQ.get(venue, 0) + 1
     hour = dt.datetime.fromtimestamp(recv_ns / 1e9, dt.timezone.utc).strftime("%Y%m%d_%H")
     handle = OPEN_FILES.get(venue)
     if handle is None or handle[0] != hour:
@@ -83,6 +93,10 @@ def write_line(venue: str, record: dict) -> None:
         handle = (hour, gzip.open(path, "at", encoding="utf-8", newline="\n"))
         OPEN_FILES[venue] = handle
     handle[1].write(json.dumps(record, separators=(",", ":")) + "\n")
+    now = time.monotonic()
+    if now - LAST_FLUSH.get(venue, 0.0) >= FLUSH_EVERY_S:
+        handle[1].flush()
+        LAST_FLUSH[venue] = now
 
 
 def close_files() -> None:
@@ -123,17 +137,18 @@ async def paced_get(pacer: Pacer, url: str, params: dict, headers: dict | None =
     return sent_ns, r.status_code, body
 
 
-def read_pairs(path: pathlib.Path | None) -> list:
-    if path is None:
-        if pathlib.Path("pairs.csv").exists():
-            path = pathlib.Path("pairs.csv")
-        else:
-            path = pathlib.Path("pairs_draft.csv")
-            log("warning: pairs.csv not found, using pairs_draft.csv (unreviewed candidate pairs)")
+def read_pairs(path: pathlib.Path) -> list:
+    # The real run needs the reviewed pairs.csv with tiers. The draft file is
+    # only accepted when named on the command line, for a smoke test.
+    if not path.exists():
+        raise SystemExit(f"{path} not found; pass --pairs pairs_draft.csv explicitly for a smoke test")
     with path.open(encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f))
     tier = [r for r in rows if r.get("tier", "").strip()]
-    return tier or rows
+    if not tier:
+        log(f"warning: no tier filled in {path}; capturing every row, smoke test only")
+        return rows
+    return tier
 
 
 async def store_market_objects(rows: list, kalshi_pacer: Pacer, poly_pacer: Pacer) -> None:
@@ -199,7 +214,10 @@ async def poly_ws_conn(tokens: list, conn_id: int, stop: asyncio.Event) -> None:
         try:
             async with websockets.connect(POLY_WS, ping_interval=None, max_size=None) as ws:
                 await ws.send(json.dumps({"assets_ids": tokens, "type": "market"}))
-                write_line("polymarket", {"kind": "meta", "event": "connect", "conn": conn_id, "tokens": len(tokens)})
+                # The token list is on the record so a disconnect on this socket
+                # only ends the blocks of these tokens in the QA step.
+                write_line("polymarket", {"kind": "meta", "event": "connect", "conn": conn_id,
+                                          "tokens": len(tokens), "token_ids": tokens})
                 log(f"polymarket ws {conn_id}: connected, {len(tokens)} tokens")
                 attempt = 0
                 pinger = asyncio.create_task(ping_loop(ws))
@@ -324,12 +342,14 @@ def parse_created(text: str) -> int:
 
 
 async def kalshi_trades_once(ticker: str, pacer: Pacer, state: dict) -> None:
-    # Amendment 1(e): cursor persisted, min_ts from the last seen trade, every
-    # page read, duplicates dropped on trade_id, block trades kept and flagged.
-    # min_ts is set one second early because I do not know whether it is inclusive.
-    st = state.setdefault(ticker, {"last_ts": 0, "seen": []})
-    seen = set(st["seen"])
-    cursor, new_ids, pages = "", [], 0
+    # Amendment 1(e): min_ts from the last seen trade, every page read,
+    # duplicates dropped on trade_id, block trades kept and flagged. min_ts is
+    # set one second early because I do not know whether it is inclusive. The
+    # state only moves on when every page came back 200: a failed page in the
+    # middle is re-read next cycle instead of being skipped past.
+    st = state.setdefault(ticker, {"last_ts": 0, "seen": {}})
+    seen = dict(st["seen"])
+    cursor, pages, max_ts = "", 0, st["last_ts"]
     while True:
         params = {"ticker": ticker, "limit": TRADES_LIMIT}
         if st["last_ts"]:
@@ -342,17 +362,18 @@ async def kalshi_trades_once(ticker: str, pacer: Pacer, state: dict) -> None:
         fresh = [t for t in trades if t.get("trade_id") not in seen]
         write_line("kalshi", {"kind": "rest_trades", "market": ticker, "sent_ns": sent_ns, "http_status": status,
                               "params": params, "body": body, "new_trade_ids": [t.get("trade_id") for t in fresh]})
+        if status != 200:
+            log(f"kalshi trades {ticker}: status {status} on page {pages}; state not advanced")
+            return
         for t in fresh:
-            seen.add(t["trade_id"])
-            new_ids.append(t["trade_id"])
-            st["last_ts"] = max(st["last_ts"], parse_created(t["created_time"]))
-        cursor = body.get("cursor") or "" if status == 200 else ""
+            seen[t["trade_id"]] = parse_created(t["created_time"])
+            max_ts = max(max_ts, seen[t["trade_id"]])
+        cursor = body.get("cursor") or ""
         if not cursor or not trades:
             break
-    if status != 200:
-        log(f"kalshi trades {ticker}: status {status}")
-    # Only ids from the last window are needed to dedup the min_ts overlap.
-    st["seen"] = [i for i in st["seen"] if i not in new_ids][-2000:] + new_ids
+    # Only trades at or after the next min_ts can come back, so only their ids are kept.
+    st["last_ts"] = max_ts
+    st["seen"] = {i: ts for i, ts in seen.items() if ts >= max_ts - 1}
 
 
 async def kalshi_trades_loop(tickers: list, pacer: Pacer, stop: asyncio.Event) -> None:
@@ -368,21 +389,46 @@ async def kalshi_trades_loop(tickers: list, pacer: Pacer, stop: asyncio.Event) -
         await asyncio.sleep(max(0.0, period - (time.monotonic() - cycle_start)))
 
 
+async def supervised(name: str, venue: str, factory, stop: asyncio.Event) -> None:
+    # A leg that dies on an unexpected exception is logged and restarted after
+    # a backoff, instead of staying silently dead for the rest of the run.
+    attempt = 0
+    while not stop.is_set():
+        try:
+            await factory()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            write_line(venue, {"kind": "meta", "event": "worker_error", "worker": name, "detail": repr(exc)})
+            log(f"{name}: {type(exc).__name__}: {exc}; restarting")
+            await backoff_sleep(attempt, name)
+            attempt += 1
+
+
 async def run(args: argparse.Namespace) -> None:
-    rows = read_pairs(pathlib.Path(args.pairs) if args.pairs else None)
+    pairs_path = pathlib.Path(args.pairs or "pairs.csv")
+    rows = read_pairs(pairs_path)
     tickers = sorted({r["kalshi_ticker"] for r in rows})
     tokens = sorted({r["poly_yes_token_id"] for r in rows} | {r["poly_no_token_id"] for r in rows})
-    log(f"capture start: {len(rows)} pairs, {len(tickers)} kalshi tickers, {len(tokens)} polymarket tokens, "
-        f"{args.hours} h")
+    log(f"capture start: run {RUN_ID}, {pairs_path}, {len(rows)} pairs, {len(tickers)} kalshi tickers, "
+        f"{len(tokens)} polymarket tokens, {args.hours} h")
+    # Amendment 1(h): the QA step reads this record to find the end of the 2 h pilot.
+    for venue in ("kalshi", "polymarket"):
+        write_line(venue, {"kind": "meta", "event": "capture_start", "pairs_file": str(pairs_path),
+                           "pairs": len(rows), "hours": args.hours})
     kalshi_pacer, poly_pacer = Pacer(1.0 / args.kalshi_rps), Pacer(1.0 / args.poly_rps)
     await store_market_objects(rows, kalshi_pacer, poly_pacer)
     stop = asyncio.Event()
-    tasks = [asyncio.create_task(poly_book_loop(tokens, poly_pacer, stop)),
-             asyncio.create_task(kalshi_book_loop(tickers, kalshi_pacer, stop)),
-             asyncio.create_task(kalshi_trades_loop(tickers, kalshi_pacer, stop)),
-             asyncio.create_task(kalshi_ws_loop(tickers, stop))]
+    legs = [("polymarket books", "polymarket", lambda: poly_book_loop(tokens, poly_pacer, stop)),
+            ("kalshi books", "kalshi", lambda: kalshi_book_loop(tickers, kalshi_pacer, stop)),
+            ("kalshi trades", "kalshi", lambda: kalshi_trades_loop(tickers, kalshi_pacer, stop)),
+            ("kalshi ws", "kalshi", lambda: kalshi_ws_loop(tickers, stop))]
     for i in range(0, len(tokens), POLY_TOKENS_PER_CONN):
-        tasks.append(asyncio.create_task(poly_ws_conn(tokens[i:i + POLY_TOKENS_PER_CONN], i // POLY_TOKENS_PER_CONN, stop)))
+        chunk, conn_id = tokens[i:i + POLY_TOKENS_PER_CONN], i // POLY_TOKENS_PER_CONN
+        legs.append((f"polymarket ws {conn_id}", "polymarket",
+                     lambda c=chunk, k=conn_id: poly_ws_conn(c, k, stop)))
+    tasks = [asyncio.create_task(supervised(name, venue, factory, stop)) for name, venue, factory in legs]
     try:
         await asyncio.wait_for(stop.wait(), timeout=args.hours * 3600 if args.hours else None)
     except asyncio.TimeoutError:
@@ -397,7 +443,7 @@ async def run(args: argparse.Namespace) -> None:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument("--hours", type=float, default=0, help="stop after this many hours (0 = until Ctrl+C)")
-    p.add_argument("--pairs", default="", help="pairs csv (default pairs.csv, else pairs_draft.csv)")
+    p.add_argument("--pairs", default="", help="pairs csv (default pairs.csv; name pairs_draft.csv for a smoke test)")
     p.add_argument("--kalshi-rps", type=float, default=DEFAULT_KALSHI_RPS)
     p.add_argument("--poly-rps", type=float, default=DEFAULT_POLY_RPS)
     return p.parse_args()

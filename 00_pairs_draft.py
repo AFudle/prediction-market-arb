@@ -1,8 +1,8 @@
 """
 Lists open markets on Kalshi and Polymarket, stores the raw listings, and
-proposes candidate pairs by title similarity. Writes data/raw/kalshi_markets_<date>.json.gz,
-data/raw/polymarket_markets_<date>.json.gz, a RETRIEVAL_LOG.md line each and
-pairs_draft.csv (no prices). Nothing else is fetched.
+proposes candidate pairs by title similarity. Writes data/raw/kalshi_markets_<date>.jsonl.gz,
+data/raw/polymarket_markets_<date>.jsonl.gz (a header line, then one raw page per line),
+a RETRIEVAL_LOG.md line each and pairs_draft.csv (no prices). Nothing else is fetched.
 """
 
 import csv
@@ -36,6 +36,15 @@ STOPWORDS = {"will", "the", "a", "an", "of", "in", "on", "at", "to", "be", "by",
              "or", "is", "this", "that", "it", "with", "from", "as", "do", "does", "than", "vs"}
 SEED = 20260902
 
+# mve_filter=exclude drops the multivariate combos (parlays over other markets);
+# the first run without it pulled 150k+ of them ahead of anything else.
+KALSHI_PARAMS = {"status": "open", "limit": KALSHI_PAGE, "mve_filter": "exclude"}
+# Gamma refuses offsets past about 2,000, so the keyset endpoint pages the rest.
+GAMMA_PARAMS = {"active": "true", "closed": "false", "limit": GAMMA_PAGE}
+KALSHI_KEEP = ("ticker", "title", "yes_sub_title", "close_time", "rules_primary", "market_type",
+               "mve_collection_ticker", "event_ticker")
+POLY_KEEP = ("id", "question", "groupItemTitle", "conditionId", "clobTokenIds", "outcomes",
+             "enableOrderBook", "endDate", "description", "feesEnabled", "feeSchedule")
 RAW_DIR = pathlib.Path("data/raw")
 LOG_PATH = RAW_DIR / "RETRIEVAL_LOG.md"
 OUT_CSV = pathlib.Path("pairs_draft.csv")
@@ -75,71 +84,87 @@ def get_with_backoff(url: str, params: dict) -> requests.Response:
     sys.exit(f"gave up on {url} after {MAX_TRIES} tries; the venue is refusing or rate-limiting, run again later")
 
 
-def list_kalshi() -> list:
-    pages, cursor, params = [], "", {"status": "open", "limit": KALSHI_PAGE}
-    while True:
-        if cursor:
+def open_listing(venue: str, endpoint: str, params: dict, day: str) -> tuple:
+    # Raw pages go to disk as they arrive, one JSON line per page after a
+    # header line. Kalshi alone lists over 100k open markets, and the first
+    # run, which held every full object in memory, passed 12 GB before it was killed.
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    path = RAW_DIR / f"{venue}_markets_{day}.jsonl.gz"
+    f = gzip.open(path, "wt", encoding="utf-8", newline="\n")
+    f.write(json.dumps({"retrieved_utc": utc_now(), "endpoint": endpoint, "params": params}) + "\n")
+    return path, f
+
+
+def keep(m: dict, fields: tuple) -> dict:
+    return {k: m.get(k) for k in fields}
+
+
+def list_kalshi(day: str) -> tuple:
+    endpoint, params = f"{KALSHI_BASE}/markets", dict(KALSHI_PARAMS)
+    path, f = open_listing("kalshi", endpoint, KALSHI_PARAMS, day)
+    rows, pages, n_all = [], 0, 0
+    with f:
+        while True:
+            body = get_with_backoff(endpoint, params).json()
+            f.write(json.dumps(body) + "\n")
+            markets = body.get("markets", [])
+            pages, n_all = pages + 1, n_all + len(markets)
+            rows += [keep(m, KALSHI_KEEP) for m in markets]
+            cursor = body.get("cursor") or ""
+            if pages % 20 == 0:
+                print(f"  kalshi: {n_all} markets so far", flush=True)
+            if not cursor or not markets:
+                break
             params["cursor"] = cursor
-        body = get_with_backoff(f"{KALSHI_BASE}/markets", params).json()
-        pages.append(body)
-        n = len(body.get("markets", []))
-        cursor = body.get("cursor") or ""
-        print(f"  kalshi page {len(pages)}: {n} markets, more={bool(cursor)}")
-        if not cursor or n == 0:
-            break
-        time.sleep(PAGE_PAUSE_S)
-    return pages
+            time.sleep(PAGE_PAUSE_S)
+    log_retrieval(f"{utc_now()} GET {endpoint} params={KALSHI_PARAMS} cursor-paginated, "
+                  f"{pages} pages, {n_all} markets -> {path.as_posix()}")
+    return rows, n_all
 
 
-def list_polymarket() -> list:
-    pages, offset = [], 0
-    while True:
-        params = {"active": "true", "closed": "false", "limit": GAMMA_PAGE, "offset": offset}
-        body = get_with_backoff(f"{GAMMA_BASE}/markets", params).json()
-        if not isinstance(body, list) or not body:
-            break
-        pages.append(body)
-        offset += len(body)
-        if len(pages) % 20 == 0:
-            print(f"  polymarket: {offset} markets so far")
-        time.sleep(PAGE_PAUSE_S)
-    return pages
+def list_polymarket(day: str) -> tuple:
+    endpoint, params = f"{GAMMA_BASE}/markets/keyset", dict(GAMMA_PARAMS)
+    path, f = open_listing("polymarket", endpoint, GAMMA_PARAMS, day)
+    rows, pages, n_all = [], 0, 0
+    with f:
+        while True:
+            body = get_with_backoff(endpoint, params).json()
+            f.write(json.dumps(body) + "\n")
+            markets = body.get("markets") or []
+            pages, n_all = pages + 1, n_all + len(markets)
+            rows += [keep(m, POLY_KEEP) for m in markets]
+            cursor = body.get("next_cursor") or ""
+            if pages % 20 == 0:
+                print(f"  polymarket: {n_all} markets so far", flush=True)
+            if not cursor or not markets:
+                break
+            params["after_cursor"] = cursor
+            time.sleep(PAGE_PAUSE_S)
+    log_retrieval(f"{utc_now()} GET {endpoint} params={GAMMA_PARAMS} after_cursor-paginated, "
+                  f"{pages} pages, {n_all} markets -> {path.as_posix()}")
+    return rows, n_all
 
 
-def save_listing(venue: str, pages: list, endpoint: str, params: dict, day: str) -> pathlib.Path:
-    path = RAW_DIR / f"{venue}_markets_{day}.json.gz"
-    with gzip.open(path, "wt", encoding="utf-8", newline="\n") as f:
-        json.dump({"retrieved_utc": utc_now(), "endpoint": endpoint, "params": params, "pages": pages}, f)
-    log_retrieval(f"{utc_now()} GET {endpoint} params={params} paginated, {len(pages)} pages -> {path.as_posix()}")
-    return path
-
-
-def kalshi_rows(pages: list) -> list:
+def kalshi_rows(markets: list) -> list:
     # Multivariate combos (mve_collection_ticker set) are parlays over other
-    # markets, not events Polymarket lists; the whole first probe page was them.
-    rows = []
-    for page in pages:
-        for m in page.get("markets", []):
-            if m.get("mve_collection_ticker") or m.get("market_type") != "binary":
-                continue
-            rows.append(m)
-    return rows
+    # markets, not events Polymarket lists; the server filter should have
+    # dropped them already, this is the belt to its braces.
+    return [m for m in markets if not m.get("mve_collection_ticker") and m.get("market_type") == "binary"]
 
 
-def poly_rows(pages: list) -> list:
+def poly_rows(markets: list) -> list:
     rows = []
-    for page in pages:
-        for m in page:
-            try:
-                outcomes = json.loads(m.get("outcomes") or "[]")
-                tokens = json.loads(m.get("clobTokenIds") or "[]")
-            except json.JSONDecodeError:
-                continue
-            # Only Yes/No markets map onto Kalshi's yes/no without a manual outcome map.
-            if outcomes != ["Yes", "No"] or len(tokens) != 2 or not m.get("enableOrderBook"):
-                continue
-            m["_yes_token"], m["_no_token"] = tokens
-            rows.append(m)
+    for m in markets:
+        try:
+            outcomes = json.loads(m.get("outcomes") or "[]")
+            tokens = json.loads(m.get("clobTokenIds") or "[]")
+        except json.JSONDecodeError:
+            continue
+        # Only Yes/No markets map onto Kalshi's yes/no without a manual outcome map.
+        if outcomes != ["Yes", "No"] or len(tokens) != 2 or not m.get("enableOrderBook"):
+            continue
+        m["_yes_token"], m["_no_token"] = tokens
+        rows.append(m)
     return rows
 
 
@@ -226,17 +251,12 @@ def write_csv(chosen: list, kalshi: list, poly: list) -> None:
 
 def main() -> None:
     day = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
-    print("listing Kalshi open markets")
-    k_pages = list_kalshi()
-    save_listing("kalshi", k_pages, f"{KALSHI_BASE}/markets", {"status": "open", "limit": KALSHI_PAGE}, day)
-    print("listing Polymarket active markets")
-    p_pages = list_polymarket()
-    save_listing("polymarket", p_pages, f"{GAMMA_BASE}/markets",
-                 {"active": "true", "closed": "false", "limit": GAMMA_PAGE, "offset": "0.."}, day)
-    kalshi, poly = kalshi_rows(k_pages), poly_rows(p_pages)
-    n_k_all = sum(len(pg.get("markets", [])) for pg in k_pages)
-    n_p_all = sum(len(pg) for pg in p_pages)
-    print(f"kalshi: {n_k_all} listed, {len(kalshi)} single binary markets after dropping multivariate combos")
+    print("listing Kalshi open markets", flush=True)
+    k_all, n_k_all = list_kalshi(day)
+    print("listing Polymarket active markets", flush=True)
+    p_all, n_p_all = list_polymarket(day)
+    kalshi, poly = kalshi_rows(k_all), poly_rows(p_all)
+    print(f"kalshi: {n_k_all} listed, {len(kalshi)} single binary markets")
     print(f"polymarket: {n_p_all} listed, {len(poly)} Yes/No order-book markets")
     chosen = propose_pairs(kalshi, poly)
     write_csv(chosen, kalshi, poly)

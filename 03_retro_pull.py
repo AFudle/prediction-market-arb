@@ -68,26 +68,29 @@ def read_pairs(path: pathlib.Path) -> list:
         return list(csv.DictReader(f))
 
 
-def historical_cutoff() -> int:
-    # historical_data doc: markets that settled before the cutoff live behind
-    # /historical/. I am not certain of the field name, so the whole body is kept.
+def parse_ts(value: object) -> int:
+    if isinstance(value, str) and not value.isdigit():
+        return int(dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+    return int(value)
+
+
+def historical_cutoff() -> dict:
+    # historical_data doc: trades before trades_created_ts live behind
+    # /historical/trades; markets (and their candlesticks) that settled before
+    # market_settled_ts live behind /historical/markets. The whole body is kept.
     body = get_json(f"{KALSHI_BASE}/historical/cutoff", {})
     save("kalshi_historical_cutoff", f"{KALSHI_BASE}/historical/cutoff", {}, body)
-    for key in ("cutoff_ts", "cutoff", "cutoff_time"):
-        if key in body:
-            value = body[key]
-            if isinstance(value, str) and not value.isdigit():
-                return int(dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
-            return int(value)
-    print("warning: no cutoff field recognised, routing everything to the live endpoints")
-    return 0
+    out = {}
+    for key in ("trades_created_ts", "market_settled_ts"):
+        if body.get(key) is not None:
+            out[key] = parse_ts(body[key])
+        else:
+            print(f"warning: {key} missing from the cutoff response, routing to the live endpoint")
+            out[key] = 0
+    return out
 
 
-def kalshi_trades(ticker: str, start_ts: int, end_ts: int, cutoff: int) -> None:
-    # Full pagination on cursor; is_block_trade left unset so block trades come
-    # through with their flag (amendment 1(e)).
-    historical = end_ts < cutoff
-    url = f"{KALSHI_BASE}/historical/trades" if historical else f"{KALSHI_BASE}/markets/trades"
+def kalshi_trades_pages(url: str, ticker: str, start_ts: int, end_ts: int) -> list:
     pages, cursor = [], ""
     while True:
         params = {"ticker": ticker, "min_ts": start_ts, "max_ts": end_ts, "limit": TRADES_LIMIT}
@@ -98,15 +101,40 @@ def kalshi_trades(ticker: str, start_ts: int, end_ts: int, cutoff: int) -> None:
         cursor = body.get("cursor") or ""
         if not cursor or not body.get("trades"):
             break
-    n = sum(len(p.get("trades", [])) for p in pages)
-    save(f"kalshi_trades_{ticker}_{start_ts}_{end_ts}", url,
-         {"ticker": ticker, "min_ts": start_ts, "max_ts": end_ts, "limit": TRADES_LIMIT, "pages": len(pages)}, pages)
-    print(f"  {ticker}: {n} trades in {len(pages)} pages ({'historical' if historical else 'live'})")
+    return pages
 
 
-def kalshi_candles(ticker: str, start_ts: int, end_ts: int, cutoff: int) -> None:
+def kalshi_trades(ticker: str, start_ts: int, end_ts: int, cutoff: dict) -> None:
+    # Full pagination on cursor; is_block_trade left unset so block trades come
+    # through with their flag (amendment 1(e)). A window that straddles the
+    # trades cutoff is split, the older part from /historical/trades.
+    split = min(max(cutoff["trades_created_ts"], start_ts), end_ts)
+    legs = []
+    if split > start_ts:
+        legs.append((f"{KALSHI_BASE}/historical/trades", start_ts, split))
+    if end_ts > split:
+        legs.append((f"{KALSHI_BASE}/markets/trades", split, end_ts))
+    for url, t0, t1 in legs:
+        pages = kalshi_trades_pages(url, ticker, t0, t1)
+        n = sum(len(p.get("trades", [])) for p in pages)
+        save(f"kalshi_trades_{ticker}_{t0}_{t1}", url,
+             {"ticker": ticker, "min_ts": t0, "max_ts": t1, "limit": TRADES_LIMIT, "pages": len(pages)}, pages)
+        print(f"  {ticker}: {n} trades in {len(pages)} pages ({url.rsplit('/', 2)[-2]})")
+
+
+def market_is_live(ticker: str) -> bool:
+    # A market archived past market_settled_ts is gone from GET /markets/{ticker}
+    # (historical_data doc), which is the only offline-free way to route candles.
+    r = requests.get(f"{KALSHI_BASE}/markets/{ticker}", timeout=TIMEOUT_S)
+    time.sleep(REQUEST_GAP_S)
+    save(f"kalshi_market_{ticker}", f"{KALSHI_BASE}/markets/{ticker}", {},
+         {"status": r.status_code, "body": r.json() if r.status_code == 200 else r.text[:2000]})
+    return r.status_code == 200
+
+
+def kalshi_candles(ticker: str, start_ts: int, end_ts: int, cutoff: dict) -> None:
     series = ticker.split("-")[0]
-    historical = end_ts < cutoff
+    historical = cutoff["market_settled_ts"] > 0 and not market_is_live(ticker)
     url = (f"{KALSHI_BASE}/historical/markets/{ticker}/candlesticks" if historical
            else f"{KALSHI_BASE}/series/{series}/markets/{ticker}/candlesticks")
     chunks, t0 = [], start_ts
@@ -118,7 +146,7 @@ def kalshi_candles(ticker: str, start_ts: int, end_ts: int, cutoff: int) -> None
     n = sum(len(c["body"].get("candlesticks", [])) for c in chunks)
     save(f"kalshi_candles1m_{ticker}_{start_ts}_{end_ts}", url,
          {"start_ts": start_ts, "end_ts": end_ts, "period_interval": 1, "chunks": len(chunks)}, chunks)
-    print(f"  {ticker}: {n} candles in {len(chunks)} chunks")
+    print(f"  {ticker}: {n} candles in {len(chunks)} chunks ({'historical' if historical else 'live'})")
 
 
 def poly_history(token: str, label: str) -> None:
