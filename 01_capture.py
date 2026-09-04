@@ -1,9 +1,11 @@
 """
 Captures both venues' order books for the pairs in pairs.csv (amendment 1):
 Polymarket market-channel WebSocket plus REST /book snapshots, Kalshi
-orderbook_delta WebSocket (only with API key env vars) plus REST orderbook and
-trades polls. Every message is written as received, one gzip JSON line per
-message, one file per venue per UTC hour under data/raw/capture/<venue>/.
+orderbook_delta WebSocket (only with API key env vars) plus the public REST
+batch polls (amendment 2: top of book for every ticker every 2 s, full depth
+every 6 s, trades on volume change). Every message is written as received, one
+gzip JSON line per message, one file per venue per UTC hour under
+data/raw/capture/<venue>/.
 """
 
 import argparse
@@ -34,8 +36,22 @@ LOG_PATH = CAPTURE_DIR / "capture_log.txt"
 TRADES_STATE_PATH = CAPTURE_DIR / "trades_state.json"
 
 BOOK_POLL_S = 60
-TRADES_POLL_S = 60
 TRADES_LIMIT = 1000
+# Kalshi without a key (amendment 2). The public REST API answers batch calls
+# without credentials: /markets?tickers= returns top of book with sizes for
+# every ticker in one call, /markets/orderbooks?tickers=&tickers=... returns
+# full depth for up to 100 tickers per call (the comma form is rejected past
+# one ticker). The per-market poll is gone; the two sweeps below replace it.
+# Trades are pulled per ticker only when a top-of-book sweep shows the volume
+# or last price moved, plus a full sweep every TRADES_SWEEP_S as a safety net,
+# because the exchange-wide trades feed runs at 100+ trades/s and our tickers
+# see a handful an hour. Probed 4 Sep 2026: 120 calls in 180 s, no 429.
+TOB_POLL_S = 2
+DEPTH_POLL_S = 6
+MARKETS_PER_CALL = 300
+ORDERBOOKS_PER_CALL = 100
+TRADES_DRAIN_S = 5
+TRADES_SWEEP_S = 1800
 # Polymarket docs ask for a text PING every 10 s; a quiet token can go minutes
 # without a frame, so staleness is judged on the PONG replies, not on data.
 PING_INTERVAL_S = 10
@@ -112,10 +128,11 @@ class Pacer:
     backoff_s: float = 0.0
 
 
-async def paced_get(pacer: Pacer, url: str, params: dict, headers: dict | None = None) -> tuple:
-    # Returns (sent_ns, status, body). A 429 doubles the wait up to BACKOFF_MAX_S
-    # with a little jitter; the caller logs and moves on rather than retrying,
-    # because the next poll is a minute away anyway.
+async def paced_get(pacer: Pacer, url: str, params, headers: dict | None = None) -> tuple:
+    # Returns (sent_ns, status, body). params is a dict or a list of pairs (the
+    # batch orderbooks call repeats the tickers key). A 429 doubles the wait up
+    # to BACKOFF_MAX_S with a little jitter; the caller logs and moves on rather
+    # than retrying, because the next sweep is seconds away anyway.
     now = time.monotonic()
     if pacer.next_at > now:
         await asyncio.sleep(pacer.next_at - now)
@@ -138,15 +155,16 @@ async def paced_get(pacer: Pacer, url: str, params: dict, headers: dict | None =
 
 
 def read_pairs(path: pathlib.Path) -> list:
-    # The real run needs the reviewed pairs.csv with tiers. The draft file is
-    # only accepted when named on the command line, for a smoke test.
+    # Amendment 2(e): the run captures every row of the frozen draft; the tier
+    # review happens before analysis and only the QA step needs it. A file
+    # with tiers filled is still honoured when given.
     if not path.exists():
-        raise SystemExit(f"{path} not found; pass --pairs pairs_draft.csv explicitly for a smoke test")
+        raise SystemExit(f"{path} not found; pass --pairs pairs_draft.csv for the frozen draft")
     with path.open(encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f))
     tier = [r for r in rows if r.get("tier", "").strip()]
     if not tier:
-        log(f"warning: no tier filled in {path}; capturing every row, smoke test only")
+        log(f"no tier filled in {path}; capturing every row (amendment 2(e), tiers come at the review)")
         return rows
     return tier
 
@@ -312,19 +330,61 @@ async def kalshi_ws_read(ws, stop: asyncio.Event) -> None:
             seqs[sid] = seq
 
 
-async def kalshi_book_loop(tickers: list, pacer: Pacer, stop: asyncio.Event) -> None:
-    period = max(BOOK_POLL_S, len(tickers) * pacer.min_gap_s * 2)
+async def kalshi_tob_loop(tickers: list, pacer: Pacer, stop: asyncio.Event, pending: set) -> None:
+    # Top of book with sizes for every ticker, MARKETS_PER_CALL per request,
+    # every TOB_POLL_S. The response is stored whole as one rest_markets line;
+    # the QA step splits it per ticker. A ticker whose volume_fp or
+    # last_price_dollars moved since the previous sweep goes on the trades
+    # queue. Missing tickers (closed, delisted, or a short reply) are logged
+    # once per sweep so the tape shows the coverage of each sweep.
+    last_seen: dict = {}
     while not stop.is_set():
         cycle_start = time.monotonic()
-        for ticker in tickers:
+        for i in range(0, len(tickers), MARKETS_PER_CALL):
             if stop.is_set():
                 return
-            sent_ns, status, body = await paced_get(pacer, f"{KALSHI_REST}/markets/{ticker}/orderbook", {})
-            write_line("kalshi", {"kind": "rest_book", "market": ticker, "sent_ns": sent_ns,
-                                  "http_status": status, "body": body})
+            chunk = tickers[i:i + MARKETS_PER_CALL]
+            sent_ns, status, body = await paced_get(pacer, f"{KALSHI_REST}/markets",
+                                                    {"tickers": ",".join(chunk), "limit": 1000})
+            markets = body.get("markets", []) if status == 200 else []
+            write_line("kalshi", {"kind": "rest_markets", "sent_ns": sent_ns, "http_status": status,
+                                  "requested": len(chunk), "returned": len(markets), "body": body})
             if status != 200:
-                log(f"kalshi orderbook {ticker}: status {status}")
-        await asyncio.sleep(max(0.0, period - (time.monotonic() - cycle_start)))
+                log(f"kalshi /markets batch: status {status}")
+                continue
+            if len(markets) != len(chunk):
+                log(f"kalshi /markets batch: {len(markets)} of {len(chunk)} tickers returned")
+            for m in markets:
+                key = (m.get("volume_fp"), m.get("last_price_dollars"))
+                prev = last_seen.get(m.get("ticker"))
+                if prev is not None and prev != key:
+                    pending.add(m["ticker"])
+                last_seen[m.get("ticker")] = key
+        await asyncio.sleep(max(0.0, TOB_POLL_S - (time.monotonic() - cycle_start)))
+
+
+async def kalshi_depth_loop(tickers: list, pacer: Pacer, stop: asyncio.Event) -> None:
+    # Full depth for every ticker, ORDERBOOKS_PER_CALL per request (the
+    # endpoint rejects more), every DEPTH_POLL_S. One rest_orderbooks line per
+    # request; each entry of body["orderbooks"] has the ticker and the same
+    # orderbook_fp shape as the single-market endpoint, so the QA step feeds
+    # them to KalshiBook.apply_rest one by one.
+    while not stop.is_set():
+        cycle_start = time.monotonic()
+        for i in range(0, len(tickers), ORDERBOOKS_PER_CALL):
+            if stop.is_set():
+                return
+            chunk = tickers[i:i + ORDERBOOKS_PER_CALL]
+            sent_ns, status, body = await paced_get(pacer, f"{KALSHI_REST}/markets/orderbooks",
+                                                    [("tickers", t) for t in chunk])
+            books = body.get("orderbooks", []) if status == 200 else []
+            write_line("kalshi", {"kind": "rest_orderbooks", "sent_ns": sent_ns, "http_status": status,
+                                  "requested": len(chunk), "returned": len(books), "body": body})
+            if status != 200:
+                log(f"kalshi /markets/orderbooks batch: status {status}")
+            elif len(books) != len(chunk):
+                log(f"kalshi /markets/orderbooks batch: {len(books)} of {len(chunk)} tickers returned")
+        await asyncio.sleep(max(0.0, DEPTH_POLL_S - (time.monotonic() - cycle_start)))
 
 
 def load_trades_state() -> dict:
@@ -376,17 +436,26 @@ async def kalshi_trades_once(ticker: str, pacer: Pacer, state: dict) -> None:
     st["seen"] = {i: ts for i, ts in seen.items() if ts >= max_ts - 1}
 
 
-async def kalshi_trades_loop(tickers: list, pacer: Pacer, stop: asyncio.Event) -> None:
+async def kalshi_trades_loop(tickers: list, pacer: Pacer, stop: asyncio.Event, pending: set) -> None:
+    # A full sweep at start and every TRADES_SWEEP_S; between sweeps only the
+    # tickers the top-of-book loop queued are read, every TRADES_DRAIN_S.
     state = load_trades_state()
-    period = max(TRADES_POLL_S, len(tickers) * pacer.min_gap_s * 2)
+    last_sweep = float("-inf")
     while not stop.is_set():
         cycle_start = time.monotonic()
-        for ticker in tickers:
+        if cycle_start - last_sweep >= TRADES_SWEEP_S:
+            batch, last_sweep = list(tickers), cycle_start
+            pending.clear()
+        else:
+            batch = sorted(pending)
+            pending.clear()
+        for ticker in batch:
             if stop.is_set():
                 break
             await kalshi_trades_once(ticker, pacer, state)
-        save_trades_state(state)
-        await asyncio.sleep(max(0.0, period - (time.monotonic() - cycle_start)))
+        if batch:
+            save_trades_state(state)
+        await asyncio.sleep(max(0.0, TRADES_DRAIN_S - (time.monotonic() - cycle_start)))
 
 
 async def supervised(name: str, venue: str, factory, stop: asyncio.Event) -> None:
@@ -420,9 +489,11 @@ async def run(args: argparse.Namespace) -> None:
     kalshi_pacer, poly_pacer = Pacer(1.0 / args.kalshi_rps), Pacer(1.0 / args.poly_rps)
     await store_market_objects(rows, kalshi_pacer, poly_pacer)
     stop = asyncio.Event()
+    pending: set = set()   # tickers whose trades the top-of-book sweep flagged
     legs = [("polymarket books", "polymarket", lambda: poly_book_loop(tokens, poly_pacer, stop)),
-            ("kalshi books", "kalshi", lambda: kalshi_book_loop(tickers, kalshi_pacer, stop)),
-            ("kalshi trades", "kalshi", lambda: kalshi_trades_loop(tickers, kalshi_pacer, stop)),
+            ("kalshi top of book", "kalshi", lambda: kalshi_tob_loop(tickers, kalshi_pacer, stop, pending)),
+            ("kalshi depth", "kalshi", lambda: kalshi_depth_loop(tickers, kalshi_pacer, stop)),
+            ("kalshi trades", "kalshi", lambda: kalshi_trades_loop(tickers, kalshi_pacer, stop, pending)),
             ("kalshi ws", "kalshi", lambda: kalshi_ws_loop(tickers, stop))]
     for i in range(0, len(tokens), POLY_TOKENS_PER_CONN):
         chunk, conn_id = tokens[i:i + POLY_TOKENS_PER_CONN], i // POLY_TOKENS_PER_CONN

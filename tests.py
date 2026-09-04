@@ -5,9 +5,12 @@ first failed assert.
 """
 
 import gzip
+import importlib
 import json
 import pathlib
+import shutil
 import sys
+import tempfile
 from decimal import Decimal
 
 import books
@@ -71,6 +74,61 @@ def test_kalshi_rest_and_crossed() -> None:
     assert not books.is_crossed(b)                      # exactly 1.00 is allowed by 1(g)
     b.apply_rest({"orderbook_fp": {"yes_dollars": [], "no_dollars": None}})
     assert books.best_yes_ask(b) is None and not books.is_crossed(b)
+
+
+def test_qa_kalshi_batch_orderbooks() -> None:
+    qa = importlib.import_module("02_qa_capture")
+    temp_dir = pathlib.Path(tempfile.mkdtemp())
+    old_capture_dir = qa.CAPTURE_DIR
+    try:
+        qa.CAPTURE_DIR = temp_dir
+        kalshi_dir = temp_dir / "kalshi"
+        kalshi_dir.mkdir()
+        path = kalshi_dir / "20260904_00.jsonl.gz"
+
+        def entry(ticker: str, yes_price: str, no_price: str) -> dict:
+            return {"ticker": ticker, "orderbook_fp": {
+                "yes_dollars": [[yes_price, "120.00"]],
+                "no_dollars": [[no_price, "130.00"]]}}
+
+        first = 1_000_000_000
+        second = first + 6 * 1_000_000_000
+        third = second + 60 * 1_000_000_000
+        records = [
+            {"kind": "meta", "event": "capture_start", "recv_ns": 0},
+            {"kind": "rest_orderbooks", "recv_ns": first, "sent_ns": first - 1,
+             "http_status": 200,
+             "body": {"orderbooks": [entry("T1", "0.4500", "0.5000"),
+                                      entry("T2", "0.4400", "0.5100")]}},
+            {"kind": "rest_markets", "recv_ns": 2, "http_status": 200,
+             "body": {"markets": [{"ticker": "T1"}, {"ticker": "T2"}]}},
+            {"kind": "rest_orderbooks", "recv_ns": second, "sent_ns": second - 1,
+             "http_status": 200, "body": {"orderbooks": [entry("T1", "0.4600", "0.4900"),
+                                                            entry("T2", "0.4300", "0.5200")]}},
+            {"kind": "rest_orderbooks", "recv_ns": third, "sent_ns": third - 1,
+             "http_status": 200, "body": {"orderbooks": [entry("T1", "0.4700", "0.4800"),
+                                                            entry("T2", "0.4200", "0.5300")]}}
+        ]
+        with gzip.open(path, "wt", encoding="utf-8", newline="\n") as f:
+            for record in records:
+                f.write(json.dumps(record) + "\n")
+
+        trackers = qa.run_kalshi([{"kalshi_ticker": "T1"}, {"kalshi_ticker": "T2"}])
+        qa.finish(trackers)
+        expected = {"T1": ("0.4700", "0.4800"), "T2": ("0.4200", "0.5300")}
+        for ticker, tr in trackers.items():
+            yes_price, no_price = expected[ticker]
+            assert tr.events == 3
+            assert tr.book.yes_bids == {price(yes_price): size("120.00")}
+            assert tr.book.no_bids == {price(no_price): size("130.00")}
+            # The 60 s gap ends the first block; the block that starts at the
+            # last snapshot has no duration and is dropped, as on a real tape.
+            assert len(tr.blocks) == 1, tr.blocks
+            assert tr.blocks[0][4] == "poll_gap"
+            assert tr.blocks[0][2] == first and tr.blocks[0][3] == second
+    finally:
+        qa.CAPTURE_DIR = old_capture_dir
+        shutil.rmtree(temp_dir)
 
 
 def test_poly_book_and_price_change() -> None:
