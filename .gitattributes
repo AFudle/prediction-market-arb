@@ -1,0 +1,3 @@
+*.html linguist-detectable=false
+data/** linguist-vendored=true
+outputs/** linguist-generated=true
