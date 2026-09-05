@@ -1,0 +1,22 @@
+pairs: 300
+pilot end (1(h)): 2026-09-04T02:19:01.082114+00:00
+decision grid points after the pilot: 7941
+kill 1 (needs 30 eligible pairs), counted over tier 1, 0 pairs:
+  pairs eligible at one or more decision times: 0
+  most pairs eligible at a single decision time: 0
+tier 2, descriptive only (not kill 1): 277 pairs, 20 eligible at one or more decision times, most at a single decision time 6
+tier 3, descriptive only (not kill 1): 14 pairs, 3 eligible at one or more decision times, most at a single decision time 1
+kill 2: pairs with >= 12 verified hours on both venues after the pilot: 153
+  mean Polymarket QA failure share: 0.0109 (kill at 0.20)
+kalshi ws frames seen: no (REST-only blocks)
+
+block end reasons:
+      kalshi end_of_tape            300
+      kalshi poll_gap               600
+  polymarket disconnect             1711
+  polymarket end_of_tape            292
+  polymarket hash_mismatch          91964
+  polymarket new_book               1158
+  polymarket snapshot_mismatch      1856
+  polymarket top_mismatch:best_ask  19943
+  polymarket top_mismatch:best_bid  2440

@@ -41,15 +41,19 @@ SEED = 20260902
 KALSHI_PARAMS = {"status": "open", "limit": KALSHI_PAGE, "mve_filter": "exclude"}
 # Gamma refuses offsets past about 2,000, so the keyset endpoint pages the rest.
 GAMMA_PARAMS = {"active": "true", "closed": "false", "limit": GAMMA_PAGE}
-KALSHI_KEEP = ("ticker", "title", "yes_sub_title", "close_time", "rules_primary", "market_type",
-               "mve_collection_ticker", "event_ticker")
+# rules_secondary added 2026-09-05 (prereg B amendment 4(b)): the frozen 3 Sep draft carried
+# only the one-line rules_primary, and the blind reviewers therefore judged Kalshi's
+# settlement terms from a summary. pairs_draft.csv and pairs.csv from that run are unchanged;
+# every future draft carries the full rules text.
+KALSHI_KEEP = ("ticker", "title", "yes_sub_title", "close_time", "rules_primary", "rules_secondary",
+               "market_type", "mve_collection_ticker", "event_ticker")
 POLY_KEEP = ("id", "question", "groupItemTitle", "conditionId", "clobTokenIds", "outcomes",
              "enableOrderBook", "endDate", "description", "feesEnabled", "feeSchedule")
 RAW_DIR = pathlib.Path("data/raw")
 LOG_PATH = RAW_DIR / "RETRIEVAL_LOG.md"
 OUT_CSV = pathlib.Path("pairs_draft.csv")
 COLUMNS = ["pair_id", "kalshi_ticker", "kalshi_title", "kalshi_close_time", "kalshi_rules_primary",
-           "poly_condition_id", "poly_yes_token_id", "poly_no_token_id", "poly_question",
+           "kalshi_rules_secondary", "poly_condition_id", "poly_yes_token_id", "poly_no_token_id", "poly_question",
            "poly_end_date", "poly_description", "poly_fee_rate", "similarity", "tier", "notes"]
 
 
@@ -244,7 +248,8 @@ def write_csv(chosen: list, kalshi: list, poly: list) -> None:
         for n, (s, i, j) in enumerate(chosen, start=1):
             k, p = kalshi[i], poly[j]
             w.writerow([f"P{n:03d}", k.get("ticker"), k.get("title"), k.get("close_time"),
-                        k.get("rules_primary"), p.get("conditionId"), p["_yes_token"], p["_no_token"],
+                        k.get("rules_primary"), k.get("rules_secondary") or "",
+                        p.get("conditionId"), p["_yes_token"], p["_no_token"],
                         p.get("question"), p.get("endDate"), p.get("description"), fee_rate_text(p),
                         f"{s:.4f}", "", ""])
 

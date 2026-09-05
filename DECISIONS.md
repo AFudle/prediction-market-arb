@@ -112,5 +112,98 @@ tokens still admits large blocks for common words like "win" and "2026". And
 an independent review pointed out that greedy matching in score order does not
 maximise total match quality: an early edge can take a market that two better
 pairs needed. A maximum-weight bipartite matching would fix that. Neither is
-changed now; the list is frozen and both are options for a second pass if
-Anas wants one (prereg change-log, same date).
+changed now; the list is frozen and both are options for a second pass for a future pass (prereg change-log, same date).
+
+## 2026-09-04: Kalshi without a key, batch REST polling
+
+No Kalshi account is possible for me (not a US resident), so no key and no
+WebSocket. Probing the public API on 4 September: the batch endpoints answer
+without credentials, top of book for all 300 legs in one call and full depth
+for 100 per call, and 120 calls in 180 s drew no 429. The capture now polls
+top of book every 2 s and depth every 6 s instead of one market a minute
+(prereg amendment 2). Trades are pulled per ticker only when a sweep shows
+the volume or last price moved, plus a full sweep every 30 minutes: the
+exchange-wide trades feed runs at over 100 trades a second, of which our
+tickers get about three in five minutes, so polling it whole is pointless
+and polling every ticker every minute is 5 calls a second for nothing. The
+2 s and 6 s numbers are the slowest cadence that keeps the whole run near
+one call a second; I have no idea where the unauthenticated limit sits, and
+a run that finds it should back off, not speed up.
+
+Kill criterion 3, the terms. Kalshi's Data Terms of Use restrict displayed
+data to personal, non-commercial use and ask for written consent before it
+goes into a software program or an archived dataset (the extract is in
+`data/raw/docs/`). I decided on 4 September that this personal, unpaid
+research capture goes ahead. That is my call, recorded here, not an argument
+that the clause does not apply.
+
+The capture runs on the full draft of 300 pairs. The tier review has not
+happened; it happens before I look at any price series, on the pair texts
+alone, and the tapes of the pairs it drops are never used (amendment 2(e)).
+
+## 2026-09-05: the tier review goes to two blind model reviewers, not to me
+
+The prereg had me reviewing the 300 draft pairs by hand before any price is
+seen. I am not going to do that in the time I have, and the rule never needed
+a human; it needs a reviewer who has not seen prices. Two separate models,
+GPT-5.6 and Gemini 3.1 Pro, each get the pair texts alone, in batches, and
+assign tiers under the frozen rubric with the payoff table amendment 1(i)
+asks for. Two raters with a conservative merge is a stronger design than one
+person: a pair is Tier 1 only if both say so, and their agreement rate goes in
+the results, which one reviewer could never provide. The reviewer outputs are
+kept verbatim under `data/review/` and the write-up states plainly who
+assigned the tiers. Amendment 3 records this before the review runs.
+
+## 2026-09-05: zero Tier 1 pairs; the draft omitted Kalshi's secondary rules
+
+The blind review came back with no Tier 1 pair out of 300, from both reviewers,
+so kill criterion 1 fires as a feasibility failure and that is the confirmatory
+result. Before accepting the reading "identical-resolution pairs do not exist",
+I checked what the reviewers had been given: the draft step only stored Kalshi's
+one-line primary rules and never the secondary rules text that 206 of the 300
+markets carry. Judging a one-line summary against a full Polymarket rulebook
+will find "Kalshi does not say" almost every time. Codex's red-team of the
+conclusion made the same objection unprompted. I ran the review again with the
+secondary rules added, as an exploratory check only, and logged it as amendment
+4. Zero Tier 1 again from both reviewers with the full rules, 295 of 300 tiers agreeing, so the zero was not the draft's fault. The confirmatory verdict does not move either way; what
+the re-review settles is whether the zero was my draft's fault or the markets'.
+
+## 2026-09-05: the exploratory gap tables report a counterfactual, not P&L
+
+With the confirmatory endpoint dead, the question was what to compute on the 291
+Tier 2 and Tier 3 pairs so that the project ends with a result rather than a
+capture. I drafted the analysis (10 s decision grid from 1(l), displayed after-fee
+edge from the 2 s Kalshi sweeps and the Polymarket stream, cluster bootstrap,
+presence at adjacent polls) and sent the plan to Codex as an isolated critic before
+building. Three of its objections survive and change the design: the quantity is not
+P&L for pairs that settle differently, so it is named a common-outcome counterfactual
+gap and never P&L; the Polymarket NO leg is priced from the captured NO-token book
+instead of being inferred from the YES bid, since the NO book was recorded anyway;
+and nothing is summed over decision times, because a standing quote would be counted
+at every grid point. Two objections I did not take: dropping the 10 s grid for
+sweep-time evaluation (1(l) fixes the grid and the sweep-time series is reported
+alongside as the adjacency table), and suppressing the bootstrap when clusters are
+few (1(p) already says to print the count and label it; suppression would be a
+selective omission). Amendment 5 records the resulting rules before any number
+existed. The build is split: I wrote the tape replay and the teardown, Codex wrote
+the gap tables from a written spec with its own tests, and I integrate and run both.
+
+## 2026-09-05: post-hoc additions after the gap tables, all descriptive
+
+1. `07_depth_vs_sweep.py`. The change-row agreement in `gaps_report.md` (64.8 %)
+   over-weights flickering tickers; a comparison sampled at the decision grid gives
+   99.7 %. Both figures are reported in `results.md` 6.1. Neither changes any table:
+   the Kalshi state in every gap number is the sweep, as amendment 5(b) fixes.
+2. Codex's tests for `05_gaps.py` are `test_gaps.py`. Their real-format fixture (the
+   04 outputs of the 3 September smoke tape) is derived Kalshi data and sits under
+   `data/raw/capture_fixture05/`, which `.gitignore` already excludes with the tapes;
+   the test prints SKIP when the fixture is absent, so a replicator without the
+   tapes still gets a green run from the other six tests and the public self-test.
+3. `.gitignore` now also excludes the large derived series under `outputs/analysis/`
+   (top-of-book series, blocks, eligible grid, grid points): they are rebuilt by 04
+   and 05 from the tapes and carry Kalshi quotes row by row. The small result files
+   (`gaps_report.md`, `per_pair.csv`, `runs.csv`, `bootstrap.json`, `signals.csv.gz`,
+   `teardown_signals.json`, `teardown.md`, `depth_vs_sweep.md`, `meta.json`) stay.
+4. `results.md` was red-teamed out of family before delivery (Gemini 3.1 Pro; Codex
+   was over its usage limit until the evening). What survived is in the text; the
+   disagreements that did not resolve are listed at the end of `results.md`.

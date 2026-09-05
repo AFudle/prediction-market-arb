@@ -81,3 +81,35 @@ markets after them, at around 4.5 kB each, so the process passed 12 GB after
 `mve_filter=exclude` on the Kalshi request, `/markets/keyset` with
 `after_cursor` on Gamma, raw pages streamed to `*.jsonl.gz` as they arrive,
 and only the matching fields kept in memory.
+
+## 2026-09-05: gaps in the 24 h capture run 20260904T001901Z
+
+The run (scheduled task, `--pairs pairs_draft.csv --hours 24`, 00:19 to 00:22
+UTC the next day) exited 0 with no worker errors and no 429s. Gaps, all left
+in the tapes for the QA step to handle:
+
+- 28 Polymarket WebSocket drops (`ConnectionClosedError: no close frame`),
+  every one reconnected in 1.0 to 1.2 s. Clustered at 10:05 to 10:08 and
+  11:xx UTC and again around 23:xx, several sockets within minutes of each
+  other, so the venue was recycling connections rather than this machine
+  losing its link. Each costs the affected 100 tokens a few seconds plus a
+  fresh snapshot.
+- One network stall at 13:54:34 to 13:54:36 UTC that hit every leg at once:
+  the Kalshi top-of-book batch, one depth batch, one trades page and one
+  Polymarket `/book` call all came back `status 0` (request failed, no HTTP
+  reply); the stalled requests waited about 55 s before failing, so the
+  Kalshi top-of-book series has two poll gaps above 30 s (max 57.9 s) there.
+  The QA step ends the REST blocks at that gap (amendment 2(c)).
+- One Kalshi trades page returned HTTP 500 at 20:54 UTC
+  (KXBIGBROTHER-26DEC31-BAR); the state was not advanced, so the next sweep
+  re-read from the last stored trade.
+- Two isolated Polymarket `/book` calls failed with `status 0` at 00:30 and
+  11:01 to 11:02 UTC; the WebSocket for those tokens stayed up.
+- 10 of the 600 Polymarket tokens returned 404 from `/book` for the whole
+  run. They belong to markets that resolved between the pair freeze on
+  3 September and the run, so those pairs have Kalshi data only and cannot
+  be eligible under amendment 1(j).
+
+Kalshi totals: 42,970 top-of-book sweeps and 43,082 depth calls, every
+successful one returning the full 300 or 100 tickers requested. Polymarket:
+12.2 million lines. Tapes 2.3 GB and 1.2 GB gzipped under `data/raw/capture/`.

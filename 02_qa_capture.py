@@ -31,8 +31,8 @@ LIQ_WINDOW_NS = 60 * 1_000_000_000
 # Amendment 1(h): the first two hours are a pilot and count for nothing.
 PILOT_NS = 2 * 3600 * 1_000_000_000
 # Without a WebSocket leg the Kalshi book is only known at REST snapshots; two
-# snapshots this far apart still count as one block, further apart is a gap.
-REST_MAX_GAP_NS = 150 * 1_000_000_000
+# snapshots up to 30 s apart are one block, more than that is a gap.
+REST_MAX_GAP_NS = 30 * 1_000_000_000
 NS_PER_HOUR = 3600 * 1_000_000_000
 KILL_1_PAIRS = 30
 KILL_2_HOURS = 12
@@ -230,15 +230,30 @@ def run_kalshi(pairs: list) -> dict:
                 continue
             kalshi_ws_dispatch(trackers, msg, ns, sid_seq, sid_members)
         elif rec.get("kind") == "rest_book" and rec.get("market") in trackers:
-            tr = trackers[rec["market"]]
-            advance_grid(tr, ns)
-            tr.events += 1
-            kalshi_rest_event(tr, rec, ws_seen)
-            update_liquidity(tr, ns)
-            tr.last_ns = ns
+            apply_kalshi_rest(trackers[rec["market"]], rec, ws_seen)
+        elif rec.get("kind") == "rest_orderbooks":
+            orderbooks = (rec.get("body") or {}).get("orderbooks")
+            if rec.get("http_status") != 200 or not isinstance(orderbooks, list):
+                continue
+            for entry in orderbooks:
+                ticker = entry.get("ticker") if isinstance(entry, dict) else None
+                if ticker in trackers:
+                    market_rec = {"recv_ns": rec["recv_ns"], "sent_ns": rec.get("sent_ns"),
+                                  "http_status": rec.get("http_status"), "body": entry}
+                    apply_kalshi_rest(trackers[ticker], market_rec, ws_seen)
+        # rest_markets is top of book only, so I leave it for later analysis.
         elif rec.get("kind") == "meta":
             meta_event(trackers, rec, ns)
     return trackers
+
+
+def apply_kalshi_rest(tr: Tracker, rec: dict, ws_seen: bool) -> None:
+    ns = rec["recv_ns"]
+    advance_grid(tr, ns)
+    tr.events += 1
+    kalshi_rest_event(tr, rec, ws_seen)
+    update_liquidity(tr, ns)
+    tr.last_ns = ns
 
 
 def kalshi_ws_dispatch(trackers: dict, msg: dict, ns: int, sid_seq: dict, sid_members: dict) -> None:
@@ -438,11 +453,8 @@ def write_outputs(pairs: list, k: dict, p: dict) -> list:
     return rows
 
 
-def kill_1_counts(pairs: list, k: dict, p: dict) -> tuple:
-    # Kill criterion 1 counts Tier 1 pairs; a draft file has no tiers yet, so
-    # then every pair is counted and the report labels it as such.
-    tier1 = [r for r in pairs if r.get("tier", "").strip() == "1"]
-    rows, label = (tier1, "tier 1") if tier1 else (pairs, "all (no tiers assigned)")
+def eligible_counts(rows: list, k: dict, p: dict) -> tuple:
+    # (pairs eligible at one or more decision times, most pairs eligible at one time)
     ever, per_grid = 0, defaultdict(int)
     for r in rows:
         kt, py = k.get(r["kalshi_ticker"]), p.get(r["poly_yes_token_id"])
@@ -450,7 +462,18 @@ def kill_1_counts(pairs: list, k: dict, p: dict) -> tuple:
         ever += bool(joint)
         for g in joint:
             per_grid[g] += 1
-    return label, len(rows), ever, max(per_grid.values(), default=0)
+    return ever, max(per_grid.values(), default=0)
+
+
+def kill_1_counts(pairs: list, k: dict, p: dict) -> tuple:
+    # Kill criterion 1 counts Tier 1 pairs. A draft file has no tier filled at
+    # all, so then every pair is counted and the report labels it as such; a
+    # reviewed file with no Tier 1 pair counts zero, as the criterion says.
+    filled = [r for r in pairs if r.get("tier", "").strip()]
+    tier1 = [r for r in filled if r["tier"].strip() == "1"]
+    rows, label = (tier1, "tier 1") if filled else (pairs, "all (no tiers assigned)")
+    ever, most = eligible_counts(rows, k, p)
+    return label, len(rows), ever, most
 
 
 def write_report(pairs: list, rows: list, k: dict, p: dict) -> str:
@@ -471,6 +494,11 @@ def write_report(pairs: list, rows: list, k: dict, p: dict) -> str:
              f"kill 1 (needs {KILL_1_PAIRS} eligible pairs), counted over {label}, {n_rows} pairs:",
              f"  pairs eligible at one or more decision times: {ever}",
              f"  most pairs eligible at a single decision time: {most}",
+             *[f"tier {t}, descriptive only (not kill 1): {n} pairs, {e} eligible at one or more "
+               f"decision times, most at a single decision time {m}"
+               for t in ("2", "3")
+               for rows_t in [[r for r in pairs if r.get("tier", "").strip() == t]]
+               for n, (e, m) in [(len(rows_t), eligible_counts(rows_t, k, p))] if n],
              f"kill 2: pairs with >= {KILL_2_HOURS} verified hours on both venues after the pilot: {len(covered)}",
              f"  mean Polymarket QA failure share: {sum(poly_fail) / max(1, len(poly_fail)):.4f} "
              f"(kill at {KILL_2_FAIL_SHARE:.2f})",

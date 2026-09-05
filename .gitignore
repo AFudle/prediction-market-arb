@@ -1,6 +1,16 @@
 # raw tapes and listings stay on this machine (Kalshi data terms, see VENUE_CITATIONS.md)
 data/raw/capture/
+data/raw/capture_*/
 data/raw/retro/
 data/raw/*_markets_*.json*.gz
 __pycache__/
 *.pyc
+# derived quote series (rebuilt by 04/05 from the tapes; large and Kalshi-derived)
+outputs/analysis/*.csv.gz
+!outputs/analysis/signals.csv.gz
+outputs/analysis/blocks.csv
+outputs/analysis/eligible_grid.csv
+outputs/analysis/kalshi_sweeps.csv
+outputs/analysis/*.log
+
+outputs/qa_blocks.csv

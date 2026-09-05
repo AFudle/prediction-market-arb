@@ -1,0 +1,26 @@
+{
+ "status": "exploratory (prereg B amendment 4(e); Tier 2 and 3 pairs, kill 1 fired)",
+ "run_id": "20260904T001901Z",
+ "pairs_file": "pairs.csv",
+ "tiers": [
+  "2",
+  "3"
+ ],
+ "pairs": 291,
+ "grid_ns": 10000000000,
+ "pilot_end_ns": 1788488341082114500,
+ "first_ns": 1788481141080852500,
+ "last_ns": 1788567755853854600,
+ "sweeps": 42971,
+ "slow_poll_ns": 5000000000,
+ "lines_read": 12263498,
+ "unparsed_sweep_levels": 0,
+ "rows": {
+  "kalshi_sweeps.csv": 42971,
+  "kalshi_tob_2s.csv.gz": 22829,
+  "kalshi_depth_top.csv.gz": 33372,
+  "poly_tob.csv.gz": 1319866
+ },
+ "kalshi_ws_seen": false,
+ "elapsed_s": 2528
+}

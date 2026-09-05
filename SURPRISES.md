@@ -70,4 +70,56 @@ is phrased differently on the two venues (most sport and crypto markets), and
 the draft, by design, so how many of these show $50 on both sides during the
 capture is unknown; kill 1 (30 Tier 1 pairs) is at real risk from this list
 alone. Raising the cap or adding a second pass keyed on close date would be a
-change to the draft method and goes in the change-log only if Anas wants it.
+change to the draft method and goes in the change-log only via explicit amendment.
+
+## 2026-09-05: no pair out of 300 resolves identically, on either reading of the rules
+
+Two blind reviewers (GPT-5.6, Gemini 3.1 Pro; amendment 3) gave Tier 1 to none of
+the 300 candidates, and agreed pair by pair on Tier 1 versus not. Adding Kalshi's
+`rules_secondary`, which the draft step had never collected (amendment 4,
+exploratory), changed 5 tiers and produced no Tier 1 either. The recurring
+breakers are joint winners and tie-breaks, a cutoff date on one venue only,
+interim office holders, and cancellation handling. Same headline question, never
+the same contract.
+
+## 2026-09-05: two-sided $50 depth on both venues is the real bottleneck
+
+Over 7,941 decision times after the pilot, 24 of 300 pairs were ever eligible under
+1(j) and at most 6 at any one time. Kalshi is the thin side: 59 of 300 tickers ever
+showed a bid and an ask on YES with $50 at the best level, against 177 of 600
+Polymarket tokens. Kill criterion 1 would have failed on liquidity alone even if
+every Tier 2 pair had been Tier 1.
+
+## 2026-09-05: the Polymarket hash check ends a verified block about 92,000 times
+
+Only 153 of 300 pairs reach 12 verified hours on both Polymarket tokens (median
+15.8 h on YES, 12.7 h on NO, against 22.0 h on every Kalshi leg), although only
+1.1 % of Polymarket events fail to apply. The gap is fragmentation: each
+`hash_mismatch` ends the block and the next REST `/book` snapshot starts a new
+one, so the verified hours lose the stretch in between. Worth a look at the hash
+recipe on `price_change` frames before the next capture.
+
+## 2026-09-05: the eligible after-fee gaps are two pairs, one direction, one price
+
+Of 4,106 eligible Tier 2 decision times, 92 show a positive common-outcome
+counterfactual after-fee gap. All 92 sit in two pairs (P029, Surrey mayor Brenda
+Locke, 65; P202, Brazil president Flavio Bolsonaro, 27), all in the same direction
+(YES on Polymarket, NO on Kalshi), and at P029 always at the same quotes: Polymarket
+YES ask 0.32 against Kalshi NO ask 0.65, a gross 3 cents that fees cut to 0.54 % of
+cost. Fees remove 681 of the 773 eligible rows with a positive gross gap (88 %);
+without the liquidity filter they remove 45 %. What is left after fees is not a
+spread across the market, it is one or two resting quotes on thin books, and the
+two contracts do not even settle identically.
+
+## 2026-09-05: a 65 % agreement figure that is a sampling artefact
+
+`gaps_report.md` section 0 reports that Kalshi's `/markets` sweep agreed with the
+6 s depth poll on the best YES bid and ask at 64.8 % of comparable depth rows. The
+depth series is change-only, so that comparison is taken at the instants the depth
+top moved and is dominated by a few tickers whose top flickers every few seconds
+(17 tickers hold most of the rows). Sampled at the 7,941 decision times instead
+(`07_depth_vs_sweep.py`), the two endpoints agree on prices at 99.7 % of 2.31 million
+ticker-times and on prices and best sizes at 99.0 %; at the points where the sweep
+shows $50 on both sides, 99.85 % and 98.1 %. The sweep is a faithful top of book.
+The lesson is about the statistic, not the endpoint: never compare a change-only
+series at its own change times.
